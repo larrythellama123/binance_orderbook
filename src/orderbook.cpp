@@ -10,15 +10,21 @@
 #include <websocketpp/client.hpp>
 #include <nlohmann/json.hpp>
 #include <signal.h>
+#include <chrono>
 
-//create bsts 
 
 using json = nlohmann::json;
 using namespace std;
+using namespace std::chrono;
 
 // WebSocket client type
 typedef websocketpp::client<websocketpp::config::asio_tls_client> client;
 typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context> context_ptr;
+std::map<websocketpp::connection_hdl, high_resolution_clock::time_point, std::owner_less<websocketpp::connection_hdl>> pings_sent;
+
+float min_network_latency = std::numeric_limits<float>::max();
+string best_endpoint  =  "";
+string current_endpoint = "";
 
 enum class Side{
     Buy,
@@ -30,131 +36,10 @@ enum class OrderType{
     FillAndKill,
 };
 
-using Price = double ;
+using Price = std::int32_t;
 using Volume = double;
 using OrderId = std::uint64_t;
 
-// struct LevelInfo{
-//     Price price_;
-//     Volume volume_;
-// };
-
-// struct 
-
-// std::vector<std::pair<Price,Volume>> BuyLevels;
-// std::vector<std::pair<Price,Volume>> SellLevels;
-
-// using LevelInfos = std::vector<LevelInfo>;
-
-
-// class OrderLevelInfos{
-//     OrderLevelInfos(const LevelInfos& bids, const LevelInfos& asks): 
-//     bids_{ bids },    
-//     asks_{ asks }
-//     { };
-//     const LevelInfos& GetBids() const {return bids_;}
-//     const LevelInfos& GetAsks() const {return asks_;}
-//     private:
-//         LevelInfos bids_;
-//         LevelInfos asks_;
-// };
-
-
-
-
-
-// class OrderManager{    
-//     public:
-//         OrderManager();
-//         void add_order(Order order);
-//         void cancel_order(int order_id);
-//         void modify_order(int order_id, int new_quantity, int new_price);
-//         void match_orders();
-//         float get_best_bid();
-//         float get_best_ask();
-//         int get_order_book_depth();
-// };
-
-// using Trades = std::vector<Trade>;
-// //is this just a vector of orders
-// class OrderBook{
-//     public:
-//         OrderBook(OrderManager order_manager, std::vector<Order> orders);
-//         void AddOrder(Side side, Price price, Volume volume) {
-//             if (side == Side::Buy) {
-//                 return AddOrder(BuyLevels, price, volume, std::less<Price>());
-//             }
-//             else {
-//                 return AddOrder(SellLevels, price, volume, std::greater<Price>());
-//             }   
-//         }
-
-//         template <class T, class Compare>
-//         void AddOrder(T& levels, Price price, Volume volume, Compare comp) {
-//             // Find the correct position to insert using lower_bound
-//             auto it = std::lower_bound(levels.begin(), levels.end(), price,
-//                 [comp](const auto& p, Price price) { return comp(p.first, price); });
-            
-//             // If order at this price level already exists, add to existing volume
-//             if (it != levels.end() && it->first == price) {
-//                 it->second += volume;
-//             }
-//             else {
-//                 // Insert new price level at correct position
-//                 levels.insert(it, {price, volume});
-//             }
-//         }
-
-//         void ModifyOrder(Side side, OrderId orderId, Price price, Volume volume){
-//             if (side == Side::Buy) {
-//                 BuyLevels[orderId].first = price;
-//                 BuyLevels[orderId].second = volume;
-//             }
-//             else {
-//                 SellLevels[orderId].first = price;
-//                 SellLevels[orderId].second = volume;
-//             }   
-//         }
-
-//         void CancelOrder(Side side, OrderId orderId){
-//             if(side==Side::Buy){
-//                 BuyLevels.erase(BuyLevels.begin() + orderId);
-//             }
-//             else{
-//                 SellLevels.erase(SellLevels.begin() + orderId);
-//             }
-//         }
-
-
-
-
-//         template <class T, class Compare>
-//         void AddOrder(T& levels, Price price, Volume volume, Compare comp) {
-//             // Find the correct position to insert using lower_bound
-//             auto it = std::lower_bound(levels.begin(), levels.end(), price,
-//                 [comp](const auto& p, Price price) { return comp(p.first, price); });
-            
-//             // If order at this price level already exists, add to existing volume
-//             if (it != levels.end() && it->first == price) {
-//                 it->second += volume;
-//             }
-//             else {
-//                 // Insert new price level at correct position
-//                 levels.insert(it, {price, volume});
-//             }
-//         }
-
-
-//         void PrintOrderBook(const std::string& symbol) {
-//             std::cout << "=== " << symbol << " ===" << std::endl;
-//             std::cout << "ASKS:" << std::endl;
-//             // Print top 5 asks (lowest prices first)
-//             std::cout << "BIDS:" << std::endl;
-//             // Print top 5 bids (highest prices first)
-//         }
-
-
-// };
 
 struct PriceLevel{
     Price price_;
@@ -166,6 +51,191 @@ struct DepthUpdate {
     uint64_t lastUpdateId;
     vector<PriceLevel> bids;
     vector<PriceLevel> asks;
+};
+
+struct EndpointResult {
+    std::string url;
+    float latency_ms;
+    bool success;
+    
+    EndpointResult(const std::string& u, float l, bool s) 
+        : url(u), latency_ms(l), success(s) {}
+};
+
+class WebSocketLatencyTester {
+private:
+    client client_;
+    std::promise<float> latency_promise_;
+    high_resolution_clock::time_point start_time_;
+    
+public:
+    WebSocketLatencyTester() {
+        // Configure WebSocket client
+        client_.clear_access_channels(websocketpp::log::alevel::all);
+        client_.clear_error_channels(websocketpp::log::elevel::all);
+        client_.init_asio();
+        client_.set_tls_init_handler([this](websocketpp::connection_hdl hdl) {
+            return on_tls_init(hdl);
+        });
+        client_.set_open_handler([this](websocketpp::connection_hdl hdl) {
+            on_open(hdl);
+        });
+        client_.set_fail_handler([this](websocketpp::connection_hdl hdl) {
+            on_fail(hdl);
+        });
+        client_.set_close_handler([this](websocketpp::connection_hdl hdl) {
+            on_close(hdl);
+        });
+    }
+    
+    float testEndpoint(const std::string& endpoint, int timeout_seconds = 5) {
+        // Reset promise for new test
+        latency_promise_ = std::promise<float>();
+        auto future = latency_promise_.get_future();
+        
+        try {
+            websocketpp::lib::error_code ec;
+            client::connection_ptr con = client_.get_connection(endpoint, ec);
+            
+            if (ec) {
+                std::cout << "Connection creation failed for " << endpoint << ": " << ec.message() << std::endl;
+                return std::numeric_limits<float>::max();
+            }
+            
+            start_time_ = high_resolution_clock::now();
+            client_.connect(con);
+            
+            // Run client in separate thread
+            std::thread client_thread([this]() {
+                client_.run();
+            });
+            
+            // Wait for result with timeout
+            auto status = future.wait_for(std::chrono::seconds(timeout_seconds));
+            
+            if (status == std::future_status::timeout) {
+                std::cout << "Timeout testing " << endpoint << std::endl;
+                client_.stop();
+                client_thread.join();
+                return std::numeric_limits<float>::max();
+            }
+            
+            float latency = future.get();
+            client_.stop();
+            client_thread.join();
+            
+            // Reset client for next test
+            client_.reset();
+            
+            return latency;
+            
+        } catch (const std::exception& e) {
+            std::cout << "Exception testing " << endpoint << ": " << e.what() << std::endl;
+            return std::numeric_limits<float>::max();
+        }
+    }
+    
+private:
+    context_ptr on_tls_init(websocketpp::connection_hdl hdl) {
+        context_ptr ctx = websocketpp::lib::make_shared<boost::asio::ssl::context>(boost::asio::ssl::context::sslv23);
+        try {
+            ctx->set_options(boost::asio::ssl::context::default_workarounds |
+                            boost::asio::ssl::context::no_sslv2 |
+                            boost::asio::ssl::context::no_sslv3 |
+                            boost::asio::ssl::context::single_dh_use);
+            ctx->set_verify_mode(boost::asio::ssl::verify_none);
+        } catch (std::exception& e) {
+            std::cout << "TLS init error: " << e.what() << std::endl;
+        }
+        return ctx;
+    }
+    
+    void on_open(websocketpp::connection_hdl hdl) {
+        // Connection successful - calculate latency
+        auto end_time = high_resolution_clock::now();
+        auto duration = duration_cast<microseconds>(end_time - start_time_);
+        float latency_ms = duration.count() / 1000.0f;
+        
+        std::cout << "Connected successfully, latency: " << latency_ms << " ms" << std::endl;
+        latency_promise_.set_value(latency_ms);
+        
+        // Close connection immediately after test
+        websocketpp::lib::error_code ec;
+        client_.close(hdl, websocketpp::close::status::normal, "Latency test complete", ec);
+    }
+    
+    void on_fail(websocketpp::connection_hdl hdl) {
+        std::cout << "Connection failed" << std::endl;
+        latency_promise_.set_value(std::numeric_limits<float>::max());
+    }
+    
+    void on_close(websocketpp::connection_hdl hdl) {
+        std::cout << "Connection closed" << std::endl;
+    }
+};
+
+class BinanceEndpointSelector {
+private:
+    WebSocketLatencyTester tester_;
+    
+public:
+    std::string selectBestEndpoint(const std::string& symbol) {
+        std::vector<std::string> endpoints = {
+            "wss://stream.binance.com:9443/ws/",
+            "wss://stream.binance.com:443/ws/",
+            "wss://stream.binance.us:9443/ws/"  // US endpoint
+        };
+        
+        std::vector<EndpointResult> results;
+        
+        std::cout << "Testing endpoints for latency..." << std::endl;
+        
+        for (const auto& base_endpoint : endpoints) {
+            // Create full WebSocket URL for the symbol
+            std::string full_url = createWebSocketUrl(base_endpoint, symbol);
+            
+            std::cout << "Testing: " << full_url << std::endl;
+            float latency = tester_.testEndpoint(full_url);
+            bool success = latency != std::numeric_limits<float>::max();
+            
+            results.emplace_back(base_endpoint, latency, success);
+            
+            if (success) {
+                std::cout << "✓ " << base_endpoint << " - " << latency << " ms" << std::endl;
+            } else {
+                std::cout << "✗ " << base_endpoint << " - FAILED" << std::endl;
+            }
+            
+            // Small delay between tests
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        
+        // Find best endpoint
+        auto best = std::min_element(results.begin(), results.end(),
+            [](const EndpointResult& a, const EndpointResult& b) {
+                if (!a.success) return false;
+                if (!b.success) return true;
+                return a.latency_ms < b.latency_ms;
+            });
+            
+        if (best != results.end() && best->success) {
+            std::cout << "\n Best endpoint: " << best->url 
+                      << " (latency: " << best->latency_ms << " ms)" << std::endl;
+            return best->url;
+        } else {
+            std::cout << "\n No working endpoints found! Using default." << std::endl;
+            return endpoints[0]; // Fallback to first endpoint
+        }
+    }
+    
+private:
+    std::string createWebSocketUrl(const std::string& base_url, const std::string& symbol) {
+        // Convert symbol to lowercase for WebSocket URL
+        std::string lower_symbol = symbol;
+        std::transform(lower_symbol.begin(), lower_symbol.end(), lower_symbol.begin(), ::tolower);
+        
+        return base_url + lower_symbol + "@depth";
+    }
 };
 
 class BinanceOrderBook {
@@ -181,6 +251,8 @@ private:
     client ws_client_;
     websocketpp::connection_hdl connection_;
     thread ws_thread_;
+    BinanceEndpointSelector endpoint_selector_;
+    std::string best_endpoint_;
 
 
 public: 
@@ -194,6 +266,8 @@ public:
         ws_client_.set_open_handler(bind(&BinanceOrderBook::on_open, this, placeholders::_1));
         ws_client_.set_fail_handler(bind(&BinanceOrderBook::on_fail,this,  placeholders::_1));
         ws_client_.set_close_handler(bind(&BinanceOrderBook::on_close,this,  placeholders::_1));
+        ws_client_.set_ping_handler(bind(&BinanceOrderBook::handle_ping,this,placeholders::_1,placeholders::_2));
+        best_endpoint_ = endpoint_selector_.selectBestEndpoint(symbol);
     }
 
     context_ptr on_tls_init(websocketpp::connection_hdl hdl) {
@@ -212,9 +286,11 @@ public:
     }
         
     void on_open(websocketpp::connection_hdl hdl) {
+        cout << "Connection opened. Starting ping timer." << endl;
     }
+
     void on_fail(websocketpp::connection_hdl hdl) {
-        std::cout << "WebSocket connection failed!" << std::endl;
+        cout << "Connection failed" << endl;
     }
 
     void on_message(websocketpp::connection_hdl hdl, client::message_ptr msg) {
@@ -223,7 +299,7 @@ public:
         depthUpdate.lastUpdateId = message["u"]; 
         if (message.contains("b") && message["b"].is_array()) {
             for (const auto& bid : message["b"]) {
-                Price price = stod(bid[0].get<string>());
+                Price price = static_cast<int32_t>(stod(bid[0].get<string>()));
                 Volume quantity = stod(bid[1].get<string>());
                 depthUpdate.bids.push_back({price, quantity});
             }
@@ -231,7 +307,7 @@ public:
 
         if (message.contains("a") && message["a"].is_array()) {
             for (const auto& ask : message["a"]) {
-                Price price = stod(ask[0].get<string>());
+                Price price = static_cast<int32_t>(stod(ask[0].get<string>()));
                 Volume quantity = stod(ask[1].get<string>());
                 depthUpdate.asks.push_back({price, quantity});
             }
@@ -349,14 +425,55 @@ public:
         return true;
     }
 
+    bool handle_ping (websocketpp::connection_hdl hdl, string payload) {
+        return true;
+    }
 
+
+    // void on_pong(client* c, websocketpp::connection_hdl hdl, std::string payload) {
+    //     auto now = high_resolution_clock::now();
+        
+    //     // Find the original ping timestamp
+    //     auto it = pings_sent.find(hdl);
+    //     if (it != pings_sent.end()) {
+    //         auto duration = duration_cast<float>(now - it->second);
+    //         std::cout << "Latency to server: " << duration.count() << " ms" << std::endl;
+    //         if(duration<min_network_latency){
+    //             min_network_latency = duration;
+    //             best_endpoint = current_endpoint;
+    //         }
+    //         pings_sent.erase(it);
+    //     }
+    // }
+
+    //     // Function to send a periodic ping
+    // void send_ping(client* c, websocketpp::connection_hdl hdl) {
+    //     std::string timestamp_str = std::to_string(high_resolution_clock::now().time_since_epoch().count());
+        
+    //     websocketpp::lib::error_code ec;
+    //     c->ping(hdl, timestamp_str, ec);
+    //     if (ec) {
+    //         std::cout << "Error sending ping: " << ec.message() << std::endl;
+    //     } else {
+    //         pings_sent[hdl] = high_resolution_clock::now();
+    //     }
+    // }
+
+    
     bool startWebSocket() {
         try {
-            string uri = "wss://stream.binance.com:9443/ws/" + 
-                        string(1, tolower(symbol_[0])) + symbol_.substr(1) + "@depth";
+            std::string uri = best_endpoint_;
+            if (best_endpoint_.back() != '/') {
+                uri += "/";
+            }
+            std::string lower_symbol = symbol_;
+            std::transform(lower_symbol.begin(), lower_symbol.end(), lower_symbol.begin(), ::tolower);
+            uri += lower_symbol + "@depth";
+            // string uri = endpoint + 
+            //             string(1, tolower(symbol_[0])) + symbol_.substr(1) + "@depth";
             
             // Convert symbol to lowercase for WebSocket
-            transform(uri.begin(), uri.end(), uri.begin(), ::tolower);
+            // transform(uri.begin(), uri.end(), uri.begin(), ::tolower);
             
             websocketpp::lib::error_code ec;
             client::connection_ptr con = ws_client_.get_connection(uri, ec);
@@ -446,6 +563,10 @@ int main(){
         cerr << "Failed to get initial snapshot" << endl;
         return 1;
     }
+
+    cout<<"Find best endpoint"<< endl;
+
+
     
     cout << "Starting WebSocket connection..." << endl;
     if (!orderbook.startWebSocket()) {
@@ -465,9 +586,12 @@ int main(){
 
     // volatile bool running = true;
     // void signalHandler(int signum) { running = false; }
-
-
-    return 0;
 }
+
+
+
+
+
+
 
 
