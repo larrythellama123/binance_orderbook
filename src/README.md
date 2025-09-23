@@ -43,7 +43,7 @@ Core implementation that maintains the order book state.
 
 ```cpp
 enum class Side { Buy, Sell };
-using Price = std::int32_t;
+using Price = std::uint32_t;
 using Volume = float;
 
 struct PriceLevel {
@@ -57,6 +57,10 @@ struct DepthUpdate {
     vector<PriceLevel> asks;
 };
 ```
+
+Price is uint32 as floating point operations are much more expensive, hence to preserve latency, I opted to use intergerss for price. For volume I used floats as if volumes were used as an int, most of the volumes would be counted as 0, losing meaning.
+
+Vector is used instead of std::map. Std::vector stores elements in a contiguous block of memory, allowing the CPU to prefetch and cache nearby data, leading to fewer cache misses and faster access
 
 ## Implementation Flow
 
@@ -84,8 +88,7 @@ Following Binance's recommended approach:
    - Applies updates to maintain current order book state
 
 ### 2. Order Book Updatee Price Level
-
-    Vector is used instead of std::map.std::vector stores elements in a contiguous block of memory, allowing the CPU to prefetch and cache nearby data, leading to fewer cache misses and faster access
+```cpp
     void updatePriceLevel(Side side, PriceLevel item ) {
         if (side == Side::Buy) {
             return updatePriceLevel(bids_, item.price_, item.volume_,  std::less<Price>());
@@ -94,8 +97,15 @@ Following Binance's recommended approach:
             return updatePriceLevel(asks_, item.price_, item.volume_, std::greater<Price>());
         }   
     }
+```
 
-    In traditional vector orderbooks, highest bids intuitively should be placed at the top of the vector for easy access since . However, this would result in much more shifting of levels in vector memory. Hence if the vector are reversed, hence we minimize the amount of memory allocation when a new pricelevel appears.
+    While traders typically want to see the best bid (highest) and best ask (lowest) at the top, this implementation prioritizes insertion performance over display convenience. In high-frequency trading scenarios:
+
+    Reduced Memory Operations: New price levels typically arrive near the current market price. With reversed ordering, most insertions happen near the vector's end rather than requiring expensive shifts of all existing elements.
+    Cache Efficiency: Vector insertions at the end are O(1) amortized, while insertions at the beginning are O(n) due to memory shifting.
+    Market Microstructure: Price updates cluster around the best bid/ask spread. Reversed ordering means these frequent updates cause minimal vector restructuring.
+
+    While the best prices aren't at index [0], they're easily accessible at bids_[-1] and asks_[-1], maintaining O(1) access to the most important price levels while optimizing for update performance in live market data scenarios.
 
 ### 3. Order Book Maintenance
 
@@ -105,7 +115,7 @@ Following Binance's recommended approach:
 - **Sorting**: Bids sorted by price (descending), Asks sorted by price (ascending)
 
 **Thread Safety:**
-- All order book modifications protected by `orderbook_mutex_`
+- All order book modifications protected by 'initialized' and 'process cache'. While 'initialized' is false, all updates will go through the update_cache. When the restapisnapshot is complete, 'process_cache' and 'initialized' is set to true, hence the code will then check for depthUpdates which are out of order, leaving a gap. If there is a gap, the snapshot all the vectors will be cleared and the snapshot will startup again. Both of these variables are atomic to help with mutlithreading.
 - Separate WebSocket thread for message handling
 
 ## Key Features
@@ -124,6 +134,28 @@ Following Binance's recommended approach:
 - Prints top 5 bid/ask levels after each update
 - Clear formatting showing price and volume
 - Continuous operation until Ctrl+C
+
+### Check for Gap
+```cpp
+        if (depthUpdate.firstUpdateId > lastUpdateId_ + 300) {
+            cerr << "Gap detected! Expected update after " << lastUpdateId_ 
+                  << " but got first update " << depthUpdate.firstUpdateId 
+                  << ". Restarting sync process." << endl;
+            lastUpdateId_ = 0;
+            firstUpdateId_ = 0;
+            bids_.clear();
+            asks_.clear();
+        
+
+            update_cache_.clear();
+            update_cache_.push_back(depthUpdate);
+            initialized_ = false;
+            process_cache_ = false;
+        }
+```
+Originally processBufferUpdates was supposed to be within RestApiSnapShot but decided to move it back to applydepthupdate function so that only one thread will be able to work with the update_cache, minimizing update_cache read and write issues. This function here checks if the event U (first update ID) is > the update ID of order book and exceeds it by at least 300 (big gap used as many gaps occurred with smaller numbers). We need to discard order book and restart the process from the beginning. Thus it sets both atomic variables to false and redoes the RestApiSnapShot.
+
+Currently many gaps are being found, but with better network connectivity, the gaps should be significantly reduced.
 
 ## Dependencies
 
