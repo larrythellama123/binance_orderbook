@@ -3,6 +3,7 @@
 #include <vector>
 #include <queue>
 #include <mutex>
+#include <atomic>
 #include <thread>
 #include <curl/curl.h>
 #include <websocketpp/config/asio_client.hpp>
@@ -10,9 +11,10 @@
 #include <nlohmann/json.hpp>
 #include <signal.h>
 #include <chrono>
-#include <algorithm>  // Missing for std::transform, std::min_element
-#include <functional> // Missing for std::bind, std::placeholders
-#include <limits>     // Missing for std::numeric_limits
+#include <algorithm>  
+#include <functional> 
+#include <limits>     
+#include <csignal>
 
 
 using json = nlohmann::json;
@@ -24,8 +26,7 @@ typedef websocketpp::client<websocketpp::config::asio_tls_client> client;
 typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context> context_ptr;
 std::map<websocketpp::connection_hdl, high_resolution_clock::time_point, std::owner_less<websocketpp::connection_hdl>> pings_sent;
 
-float min_network_latency = std::numeric_limits<float>::max();
-
+std::atomic<bool> should_stop_{false};
 
 enum class Side{
     Buy,
@@ -33,7 +34,7 @@ enum class Side{
 };
 
 
-using Price = std::int32_t;
+using Price = std::uint32_t;
 using Volume = float;
 
 struct PriceLevel{
@@ -235,7 +236,7 @@ private:
     vector<PriceLevel> bids_;
     vector<PriceLevel> asks_;
     queue<DepthUpdate> update_cache_;
-    mutex orderbook_mutex_;
+    // mutex orderbook_mutex_;
     bool initialized_ = false;
     
     client ws_client_;
@@ -305,7 +306,6 @@ public:
     }
 
     void applyDepthUpdate(DepthUpdate depthUpdate){
-        lock_guard<mutex> lock(orderbook_mutex_);
         if (!initialized_) {
             // Buffer updates until initial snapshot gotten
             update_cache_.push(depthUpdate);
@@ -314,7 +314,7 @@ public:
         if (depthUpdate.lastUpdateId <= lastUpdateId_){
             return;
         }
-
+        // lock_guard<mutex> lock(orderbook_mutex_);
         for(const auto& bid: depthUpdate.bids){
             updatePriceLevel(Side::Buy, bid);
         }
@@ -375,7 +375,7 @@ public:
 
         try {
             json snapshot = json::parse(response);
-            lock_guard<mutex> lock(orderbook_mutex_);
+            // lock_guard<mutex> lock(orderbook_mutex_);
             lastUpdateId_ = snapshot["lastUpdateId"];
 
 
@@ -476,7 +476,20 @@ public:
             
             // Start the WebSocket thread
             ws_thread_ = thread([this]() {
-                ws_client_.run();
+                while (!should_stop_.load()) {
+                try {
+                    // Run with timeout so we can check the flag periodically
+                    ws_client_.run_one();
+                } catch (const std::exception& e) {
+                        if (!should_stop_.load()) {
+                            cerr << "WebSocket error: " << e.what() << endl;
+                        }
+                        break;
+                    }
+                }
+                
+                // Clean shutdown
+                ws_client_.stop();
             });
             
             return true;
@@ -534,7 +547,31 @@ public:
         // Print top 5 bids (highest prices first)
     }
 
+    void stopWebSocket() {
+        should_stop_.store(true);
+        ws_client_.stop();  
+        
+        if (ws_thread_.joinable()) {
+            ws_thread_.join();
+        }
+    }
+
+
+
 };
+BinanceOrderBook* g_instance = nullptr;
+
+void signalHandler(int signal) {
+    if (signal == SIGINT) {
+        cout << "\nReceived SIGINT, shutting down gracefully..." << endl;
+        if (g_instance) {
+            g_instance->stopWebSocket();
+        }
+        exit(0);
+    }
+}
+
+
 
 int main(){
     string symbol;
@@ -545,29 +582,28 @@ int main(){
     transform(symbol.begin(), symbol.end(), symbol.begin(), ::toupper);
     
     BinanceOrderBook orderbook(symbol);
+    g_instance = &orderbook;
     
     cout << "Getting initial snapshot..." << endl;
-    if (!orderbook.RestApiSnapShot(symbol)) {
-        cerr << "Failed to get initial snapshot" << endl;
-        return 1;
-    }
-
-    cout<<"Find best endpoint"<< endl;
-
-
-    
     cout << "Starting WebSocket connection..." << endl;
     if (!orderbook.startWebSocket()) {
         cerr << "Failed to start WebSocket" << endl;
         return 1;
     }
+    cout<<"Getting snapshot"<< endl;
+    if (!orderbook.RestApiSnapShot(symbol)) {
+        cerr << "Failed to get initial snapshot" << endl;
+        return 1;
+    }
+
     
     cout << "Press Ctrl+C to stop..." << endl;
-    
     // Keep running until interrupted
-    while (true) {
+    signal(SIGINT, signalHandler);
+    while (!should_stop_.load()) {
         this_thread::sleep_for(chrono::seconds(1));
     }
+
     
     return 0;
 
