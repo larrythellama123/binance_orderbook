@@ -24,7 +24,6 @@ using namespace std::chrono;
 // WebSocket client type
 typedef websocketpp::client<websocketpp::config::asio_tls_client> client;
 typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context> context_ptr;
-std::map<websocketpp::connection_hdl, high_resolution_clock::time_point, std::owner_less<websocketpp::connection_hdl>> pings_sent;
 
 std::atomic<bool> should_stop_{false};
 
@@ -102,10 +101,8 @@ public:
             start_time_ = high_resolution_clock::now();
             client_.connect(con);
             
-            // Run client in separate thread
-            // std::thread client_thread([this]() {
-                client_.run();
-            // });
+
+            client_.run();
             
             // Wait for result with timeout
             auto status = future.wait_for(std::chrono::seconds(timeout_seconds));
@@ -113,13 +110,11 @@ public:
             if (status == std::future_status::timeout) {
                 std::cout << "Timeout testing " << endpoint << std::endl;
                 client_.stop();
-                // client_thread.join();
                 return std::numeric_limits<float>::max();
             }
             
             float latency = future.get();
             client_.stop();
-            // client_thread.join();
             
             // Reset client for next test
             client_.reset();
@@ -322,7 +317,6 @@ public:
         }
         queue_.push_back(depthUpdate);
         queue_mutex_.unlock();
-        // applyDepthUpdate(depthUpdate);
     }
 
     void applyDepthUpdate(const DepthUpdate& depthUpdate){
@@ -352,7 +346,6 @@ public:
         
             queue_.clear();
             update_cache_.clear();
-            // update_cache_.push_back(depthUpdate);
             initialized_ = false;
         }
   
@@ -437,6 +430,7 @@ public:
                 }
             }
             initialized_ = true;
+
             //process the buffer updates here 
             for (int i = 0; i < update_cache_.size(); i++) {
             
@@ -451,7 +445,6 @@ public:
                     }
                     queue_.push_back(update_cache_[i]);
                     queue_mutex_.unlock();
-                    // applyDepthUpdate(update_cache_[i]);
                 }
                 // if the update_cache_ is empty, this means new snapshot needs to be taken, hence return false and start again
                 if(update_cache_.empty()){
@@ -635,7 +628,6 @@ int main(){
     cout<<"Getting snapshot"<< endl;
 
     cout << "Press Ctrl+C to stop..." << endl;
-    // Keep running until interrupted
     signal(SIGINT, signalHandler);
 
     int failure_count = 0;
