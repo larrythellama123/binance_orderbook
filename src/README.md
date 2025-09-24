@@ -60,7 +60,7 @@ struct DepthUpdate {
 
 Price is uint32 as floating point operations are much more expensive, hence to preserve latency, I opted to use intergerss for price. For volume I used floats as if volumes were used as an int, most of the volumes would be counted as 0, losing meaning.
 
-Vector is used instead of std::map. Std::vector stores elements in a contiguous block of memory, allowing the CPU to prefetch and cache nearby data, leading to fewer cache misses and faster access
+Vector is used instead of std::map. std::vector stores elements in a contiguous block of memory, allowing the CPU to prefetch and cache nearby data, leading to fewer cache misses and faster access
 
 ## Implementation Flow
 
@@ -87,7 +87,56 @@ Following Binance's recommended approach:
    - Processes only updates with `lastUpdateId > snapshot.lastUpdateId`
    - Applies updates to maintain current order book state
 
-### 2. Order Book Updatee Price Level
+
+### 3. Order Book Maintenance
+
+**Price Level Updates:**
+- **Volume = 0**: Remove price level from order book
+- **Volume > 0**: Update existing level or insert new level
+- **Sorting**: Bids sorted by price (descending), Asks sorted by price (ascending)
+
+**Thread Safety:**
+- Separate WebSocket thread for message handling
+- The atomic variable 'initialized' acts a mutex for the 2 threads. While the orderbook in uninitialized, the update_cache will be filled.
+- When the snapshot completes, intitialized is set to true, hence the other thread will no longer be making changes to update_cache.
+- The snapshot fucntion will then push the valid updates from update_cache to the queue_ and the websocket stream thread will continue   to function normally and also push to queue_
+
+## Key Features
+
+### Endpoint Optimization
+- Automatic selection of fastest Binance endpoint
+- Latency measurement for connection optimization
+- Fallback mechanism for endpoint failures
+
+### Robust Data Handling
+- JSON parsing with error handling
+- Update buffering during initialization
+- Proper sequence number validation
+
+### Real-time Display
+- Prints top 5 bid/ask levels after each update
+- Clear formatting showing price and volume
+- Continuous operation until Ctrl+C
+
+### Check For Gap
+```cpp
+        if (depthUpdate.firstUpdateId > lastUpdateId_ + 2) {
+            cerr << "Gap detected! Expected update after " << lastUpdateId_ 
+                  << " but got first update " << depthUpdate.firstUpdateId 
+                  << ". Restarting sync process." << endl;
+            lastUpdateId_ = 0;
+            firstUpdateId_ = 0;
+            bids_.clear();
+            asks_.clear();
+        
+
+            update_cache_.clear();
+            initialized_ = false;
+        }
+```
+This function here checks if the event U (first update ID) is > the update ID of order book and exceeds it by at least 1. We need to discard order book and restart the process from the beginning. Thus it sets atomic variables to false and redoes the RestApiSnapShot.
+
+### Order Book Price Level Arrangement
 ```cpp
     void updatePriceLevel(Side side, PriceLevel item ) {
         if (side == Side::Buy) {
@@ -107,56 +156,8 @@ Following Binance's recommended approach:
 
     While the best prices aren't at index [0], they're easily accessible at bids_[-1] and asks_[-1], maintaining O(1) access to the most important price levels while optimizing for update performance in live market data scenarios.
 
-### 3. Order Book Maintenance
 
-**Price Level Updates:**
-- **Volume = 0**: Remove price level from order book
-- **Volume > 0**: Update existing level or insert new level
-- **Sorting**: Bids sorted by price (descending), Asks sorted by price (ascending)
-
-**Thread Safety:**
-- Separate WebSocket thread for message handling
-- The atomic variable 'initialized' acts a mutex for the 2 threads. While the orderbook in uninitialized, the update_cache will be filled.
-- When the snapshot completes, intitialized is set to true, hence the other thread will no longer be making changes to update_cache.
-- The snapshot fucntion will then push the valid updates from update_cache to bids_ and asks_  and the websocket stream thread will continue to function normally
-
-## Key Features
-
-### Endpoint Optimization
-- Automatic selection of fastest Binance endpoint
-- Latency measurement for connection optimization
-- Fallback mechanism for endpoint failures
-
-### Robust Data Handling
-- JSON parsing with error handling
-- Update buffering during initialization
-- Proper sequence number validation
-
-### Real-time Display
-- Prints top 5 bid/ask levels after each update
-- Clear formatting showing price and volume
-- Continuous operation until Ctrl+C
-
-### Check for Gap
-```cpp
-        if (depthUpdate.firstUpdateId > lastUpdateId_ + 2) {
-            cerr << "Gap detected! Expected update after " << lastUpdateId_ 
-                  << " but got first update " << depthUpdate.firstUpdateId 
-                  << ". Restarting sync process." << endl;
-            lastUpdateId_ = 0;
-            firstUpdateId_ = 0;
-            bids_.clear();
-            asks_.clear();
-        
-
-            update_cache_.clear();
-            initialized_ = false;
-        }
-```
-This function here checks if the event U (first update ID) is > the update ID of order book and exceeds it by at least 1. We need to discard order book and restart the process from the beginning. Thus it sets atomic variables to false and redoes the RestApiSnapShot.
-
-
-### endpoint failure
+### Endpoint Failure
 ```cpp
     int failure_count = 0;
     while (!should_stop_.load()) {
@@ -187,6 +188,89 @@ This function here checks if the event U (first update ID) is > the update ID of
     }
 ```
 If the snapshot fails after 10 tries (e.g. endpoint starts giving values that cannot be used) , then orderbook will remove the malfunctioning endpoint and try to start the websocket with one. 
+
+
+### Alleviating Race Conditions With Queue
+```cpp
+    for (int i = 0; i < update_cache_.size(); i++) {
+    
+        // if the update_cache_ is empty, this means new snapshot needs to be taken, hence return false and start again
+        if(update_cache_.empty()){
+            return false;
+        }
+        if (update_cache_[i].lastUpdateId > lastUpdateId_) {
+            while (!queue_mutex_.try_lock()) {
+                cout<< " mutex unavailable, doing other work..." << std::endl;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            queue_.push_back(update_cache_[i]);
+            queue_mutex_.unlock();
+            // applyDepthUpdate(update_cache_[i]);
+        }
+        // if the update_cache_ is empty, this means new snapshot needs to be taken, hence return false and start again
+        if(update_cache_.empty()){
+            return false;
+        }
+    }
+
+    void popQueuePacket(){
+        //if queue is not empty, send the first packet for processing
+        while (!queue_mutex_.try_lock()) {
+            cout<< " mutex unavailable, doing other work..." << std::endl;
+            return;
+        }
+        if(!queue_.empty()){
+            applyDepthUpdate(queue_[0]);
+            queue_.erase(queue_.begin());
+        }
+        queue_mutex_.unlock();
+    }
+
+    bool startWebSocket() {
+        try {
+            std::string uri = best_endpoint_;
+            if (best_endpoint_.back() != '/') {
+                uri += "/";
+            }
+            std::string lower_symbol = symbol_;
+            std::transform(lower_symbol.begin(), lower_symbol.end(), lower_symbol.begin(), ::tolower);
+            uri += lower_symbol + "@depth@100ms";
+           
+            websocketpp::lib::error_code ec;
+            client::connection_ptr con = ws_client_.get_connection(uri, ec);
+            
+            if (ec) {
+                cout << "Could not create connection: " << ec.message() << endl;
+                return false;
+            }
+            
+            ws_client_.connect(con);
+            
+            ws_thread_ = thread([this]() {
+                while (!should_stop_.load()) {
+                    try {
+                        ws_client_.run_one();
+                    } catch (const std::exception& e) {
+                            if (!should_stop_.load()) {
+                                cerr << "WebSocket error: " << e.what() << endl;
+                            }
+                            break;
+                        }
+                    popQueuePacket();
+                }
+                ws_client_.stop();
+            });
+            
+            return true;
+            
+        } catch (const exception& e) {
+            cerr << "WebSocket connection failed: " << e.what() << endl;
+            return false;
+        }
+    }
+
+```
+Queue system is implemented here so that when RestApiSnapshot is processing the update_cache while WebSocketStream thread is processing the incoming depth updates, both can access bids_ and asks_ vectors in an orderly manner. Hence they will wait for a mutex to be free before adding to the queue. 
 
 
 ## Dependencies
@@ -235,13 +319,12 @@ BIDS:
 ## Error Handling
 
 - **Network Failures**: Graceful handling of connection issues
-- **JSON Parse Errors**: Validation of message format
-- **SSL/TLS Issues**: Proper certificate handling
+- **JSON Parse Errors**: If there are Json parsing errors, the error will be caught and displayed to user
 - **Timeout Management**: Prevents indefinite blocking
 
 ## Limitations and Known Issues
 
-1. **Price Precision**: Uses integer representation for prices (may need decimal handling for some pairs)
+1. **Price Precision**: Uses integer representation for prices, since floating representation is costly
 2. **Memory Management**: Unbounded growth potential for large order books
 3. **Reconnection Logic**: No automatic reconnection on WebSocket disconnection
 4. **Error Recovery**: Limited error recovery mechanisms
@@ -255,4 +338,4 @@ BIDS:
 - **Metrics**: Latency monitoring and performance statistics
 - **Decimal Prices**: Support for high-precision price representation
 - **Order Book Visualization**: Enhanced display formatting
-- **Multiple Symbols**: Simultaneous tracking of multiple trading pairs
+

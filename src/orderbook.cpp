@@ -27,7 +27,6 @@ typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context> conte
 std::map<websocketpp::connection_hdl, high_resolution_clock::time_point, std::owner_less<websocketpp::connection_hdl>> pings_sent;
 
 std::atomic<bool> should_stop_{false};
-std::atomic<bool> stop_cache_push{false};
 
 enum class Side{
     Buy,
@@ -179,7 +178,6 @@ public:
     std::vector<std::string> endpoints = {
             "wss://stream.binance.com:9443/ws/",
             "wss://stream.binance.com:443/ws/",
-            "wss://data-stream.binance.vision/"
         };
     std::string selectBestEndpoint(const std::string& symbol) {
 
@@ -240,7 +238,8 @@ private:
     vector<PriceLevel> bids_;
     vector<PriceLevel> asks_;
     vector<DepthUpdate> update_cache_;
-    mutex orderbook_mutex_;
+    vector<DepthUpdate> queue_;
+    mutex queue_mutex_;
     
     
     client ws_client_;  
@@ -317,8 +316,13 @@ public:
                 depthUpdate.asks.push_back({price, quantity});
             }
         }
-        
-        applyDepthUpdate(depthUpdate);
+         while (!queue_mutex_.try_lock()) {
+            cout<< " mutex unavailable, doing other work..." << std::endl;
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+        queue_.push_back(depthUpdate);
+        queue_mutex_.unlock();
+        // applyDepthUpdate(depthUpdate);
     }
 
     void applyDepthUpdate(const DepthUpdate& depthUpdate){
@@ -337,7 +341,7 @@ public:
             return;
         }
 
-        if (depthUpdate.firstUpdateId > lastUpdateId_ + 2) {
+        if (depthUpdate.firstUpdateId > lastUpdateId_ + 1) {
             cerr << "Gap detected! Expected update after " << lastUpdateId_ 
                   << " but got first update " << depthUpdate.firstUpdateId 
                   << ". Restarting sync process." << endl;
@@ -346,7 +350,7 @@ public:
             bids_.clear();
             asks_.clear();
         
-
+            queue_.clear();
             update_cache_.clear();
             // update_cache_.push_back(depthUpdate);
             initialized_ = false;
@@ -441,7 +445,13 @@ public:
                     return false;
                 }
                 if (update_cache_[i].lastUpdateId > lastUpdateId_) {
-                    applyDepthUpdate(update_cache_[i]);
+                    while (!queue_mutex_.try_lock()) {
+                        cout<< " mutex unavailable, doing other work..." << std::endl;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    queue_.push_back(update_cache_[i]);
+                    queue_mutex_.unlock();
+                    // applyDepthUpdate(update_cache_[i]);
                 }
                 // if the update_cache_ is empty, this means new snapshot needs to be taken, hence return false and start again
                 if(update_cache_.empty()){
@@ -449,18 +459,32 @@ public:
                 }
             }
         } catch (const json::parse_error& e) {
-            std::cerr << "Message is not valid JSON. Parse error: " << e.what() << std::endl;
+            cerr << "Message is not valid JSON. Parse error: " << e.what() << endl;
             return false;
         }
         catch (const std::exception& e) {
-                std::cerr << "An unexpected error occurred: " << e.what() << std::endl;
+                cerr << "An unexpected error occurred: " << e.what() << endl;
                 return false;
             }
+        cout<< "Snapshot successful" << endl;
         return true;
     }
 
     bool handle_ping (websocketpp::connection_hdl hdl, string payload) {
         return true;
+    }
+
+    void popQueuePacket(){
+        //if queue is not empty, send the first packet for processing
+        while (!queue_mutex_.try_lock()) {
+            cout<< " mutex unavailable, doing other work..." << std::endl;
+            return;
+        }
+        if(!queue_.empty()){
+            applyDepthUpdate(queue_[0]);
+            queue_.erase(queue_.begin());
+        }
+        queue_mutex_.unlock();
     }
 
     
@@ -486,14 +510,15 @@ public:
             
             ws_thread_ = thread([this]() {
                 while (!should_stop_.load()) {
-                try {
-                    ws_client_.run_one();
-                } catch (const std::exception& e) {
-                        if (!should_stop_.load()) {
-                            cerr << "WebSocket error: " << e.what() << endl;
+                    try {
+                        ws_client_.run_one();
+                    } catch (const std::exception& e) {
+                            if (!should_stop_.load()) {
+                                cerr << "WebSocket error: " << e.what() << endl;
+                            }
+                            break;
                         }
-                        break;
-                    }
+                    popQueuePacket();
                 }
                 ws_client_.stop();
             });
@@ -540,7 +565,6 @@ public:
 
 
     void PrintOrderBook(const std::string& symbol) {
-        std::lock_guard<std::mutex> lock(orderbook_mutex_);
         std::cout << "=== " << symbol << " ===" << std::endl;
         // Print top 5 asks (lowest prices first)
         std::cout << "ASKS:" << std::endl;
