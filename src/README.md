@@ -115,8 +115,10 @@ Following Binance's recommended approach:
 - **Sorting**: Bids sorted by price (descending), Asks sorted by price (ascending)
 
 **Thread Safety:**
-- All order book modifications protected by 'initialized' and 'process cache'. While 'initialized' is false, all updates will go through the update_cache. When the restapisnapshot is complete, 'process_cache' and 'initialized' is set to true, hence the code will then check for depthUpdates which are out of order, leaving a gap. If there is a gap, the snapshot all the vectors will be cleared and the snapshot will startup again. Both of these variables are atomic to help with mutlithreading.
 - Separate WebSocket thread for message handling
+- The atomic variable 'initialized' acts a mutex for the 2 threads. While the orderbook in uninitialized, the update_cache will be filled.
+- When the snapshot completes, intitialized is set to true, hence the other thread will no longer be making changes to update_cache.
+- The snapshot fucntion will then push the valid updates from update_cache to bids_ and asks_  and the websocket stream thread will continue to function normally
 
 ## Key Features
 
@@ -137,7 +139,7 @@ Following Binance's recommended approach:
 
 ### Check for Gap
 ```cpp
-        if (depthUpdate.firstUpdateId > lastUpdateId_ + 300) {
+        if (depthUpdate.firstUpdateId > lastUpdateId_ + 2) {
             cerr << "Gap detected! Expected update after " << lastUpdateId_ 
                   << " but got first update " << depthUpdate.firstUpdateId 
                   << ". Restarting sync process." << endl;
@@ -148,14 +150,44 @@ Following Binance's recommended approach:
         
 
             update_cache_.clear();
-            update_cache_.push_back(depthUpdate);
             initialized_ = false;
-            process_cache_ = false;
         }
 ```
-Originally processBufferUpdates was supposed to be within RestApiSnapShot but decided to move it back to applydepthupdate function so that only one thread will be able to work with the update_cache, minimizing update_cache read and write issues. This function here checks if the event U (first update ID) is > the update ID of order book and exceeds it by at least 300 (big gap used as many gaps occurred with smaller numbers). We need to discard order book and restart the process from the beginning. Thus it sets both atomic variables to false and redoes the RestApiSnapShot.
+This function here checks if the event U (first update ID) is > the update ID of order book and exceeds it by at least 1. We need to discard order book and restart the process from the beginning. Thus it sets atomic variables to false and redoes the RestApiSnapShot.
 
-Currently many gaps are being found, but with better network connectivity, the gaps should be significantly reduced.
+
+### endpoint failure
+```cpp
+    int failure_count = 0;
+    while (!should_stop_.load()) {
+        if(!orderbook.initialized_){
+            if (!orderbook.RestApiSnapShot(symbol)) {
+                cerr << "Failed to get snapshot" << endl;
+                cout << "Retrying snapshot" << endl;   
+                if(failure_count==10){
+                    cout << "Shut down current websocket and try the other endpoint" << endl;   
+                    orderbook.stopWebSocket();
+
+                    //remove old best endpoint and assign it new endpoint value
+                    string newest_endpoint = orderbook.removeBestEndpoint();
+                    if(newest_endpoint == ""){
+                        cout << "No more endpoints left" << endl;
+                        return 1;   
+                    }
+                    //start orderbook again with new endpoint
+                    orderbook.startWebSocket();
+                }
+                failure_count++;          
+            }
+            else{
+                failure_count = 0;
+            }
+        }
+        this_thread::sleep_for(chrono::seconds(1));
+    }
+```
+If the snapshot fails after 10 tries (e.g. endpoint starts giving values that cannot be used) , then orderbook will remove the malfunctioning endpoint and try to start the websocket with one. 
+
 
 ## Dependencies
 

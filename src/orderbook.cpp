@@ -27,6 +27,7 @@ typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context> conte
 std::map<websocketpp::connection_hdl, high_resolution_clock::time_point, std::owner_less<websocketpp::connection_hdl>> pings_sent;
 
 std::atomic<bool> should_stop_{false};
+std::atomic<bool> stop_cache_push{false};
 
 enum class Side{
     Buy,
@@ -175,13 +176,13 @@ private:
     WebSocketLatencyTester tester_;
     
 public:
-    std::string selectBestEndpoint(const std::string& symbol) {
-        std::vector<std::string> endpoints = {
+    std::vector<std::string> endpoints = {
             "wss://stream.binance.com:9443/ws/",
-            // "wss://stream.binance.com:443/ws/",
-            // "wss://stream.binance.us:9443/ws/" 
+            "wss://stream.binance.com:443/ws/",
+            "wss://data-stream.binance.vision/"
         };
-        
+    std::string selectBestEndpoint(const std::string& symbol) {
+
         std::vector<EndpointResult> results;
         
         std::cout << "Testing endpoints for latency..." << std::endl;
@@ -242,14 +243,15 @@ private:
     mutex orderbook_mutex_;
     
     
-    client ws_client_;
+    client ws_client_;  
     websocketpp::connection_hdl connection_;
     thread ws_thread_;
-    BinanceEndpointSelector endpoint_selector_;
+    
     std::string best_endpoint_;
-
+    BinanceEndpointSelector endpoint_selector_;
 
 public: 
+    
     atomic<bool> initialized_{false};
     BinanceOrderBook(const string& symbol) : symbol_(symbol) {
         ws_client_.clear_access_channels(websocketpp::log::alevel::all);
@@ -299,59 +301,56 @@ public:
         DepthUpdate depthUpdate;
         depthUpdate.lastUpdateId = message["u"]; 
         depthUpdate.firstUpdateId = message["U"];
-        if(firstUpdateId_==0){
-            firstUpdateId_ = message["U"];
-            cout<<firstUpdateId_<<"first update id"<<endl;
-        }
+
         if (message.contains("b") && message["b"].is_array()) {
             for (const auto& bid : message["b"]) {
-                Price price = stoi(bid[0].get<string>());
-                Volume quantity = stof(bid[1].get<string>());
+                Price price = static_cast<uint32_t>(stod((bid[0].get<string>())));
+                Volume quantity = static_cast<float>(stod((bid[1].get<string>())));
                 depthUpdate.bids.push_back({price, quantity});
             }
         }
 
         if (message.contains("a") && message["a"].is_array()) {
             for (const auto& ask : message["a"]) {
-                Price price = stoi(ask[0].get<string>());
-                Volume quantity = stof(ask[1].get<string>());
+                Price price = static_cast<uint32_t>(stod((ask[0].get<string>())));
+                Volume quantity = static_cast<float>(stod((ask[1].get<string>())));
                 depthUpdate.asks.push_back({price, quantity});
             }
         }
-        // if(process_cache_==true && initialized_){
-        //     processBufferedUpdates();
-        //     process_cache_ = false;
-        //     return;
-        // }
+        
         applyDepthUpdate(depthUpdate);
     }
 
     void applyDepthUpdate(const DepthUpdate& depthUpdate){
         if (!initialized_) {
+            //capture the first update id from depth update 
+            if(firstUpdateId_==0){
+                firstUpdateId_ = depthUpdate.firstUpdateId;
+            }
             // Buffer updates until initial snapshot gotten
             update_cache_.push_back(depthUpdate);
             return;
         }
         
+        
         if (depthUpdate.lastUpdateId <= lastUpdateId_){
             return;
         }
 
-        // if (depthUpdate.firstUpdateId > lastUpdateId_ + 300) {
-        //     cerr << "Gap detected! Expected update after " << lastUpdateId_ 
-        //           << " but got first update " << depthUpdate.firstUpdateId 
-        //           << ". Restarting sync process." << endl;
-        //     lastUpdateId_ = 0;
-        //     firstUpdateId_ = 0;
-        //     bids_.clear();
-        //     asks_.clear();
+        if (depthUpdate.firstUpdateId > lastUpdateId_ + 2) {
+            cerr << "Gap detected! Expected update after " << lastUpdateId_ 
+                  << " but got first update " << depthUpdate.firstUpdateId 
+                  << ". Restarting sync process." << endl;
+            lastUpdateId_ = 0;
+            firstUpdateId_ = 0;
+            bids_.clear();
+            asks_.clear();
         
 
-        //     update_cache_.clear();
-        //     update_cache_.push_back(depthUpdate);
-        //     initialized_ = false;
-        //     process_cache_ = false;
-        // }
+            update_cache_.clear();
+            // update_cache_.push_back(depthUpdate);
+            initialized_ = false;
+        }
   
 
         for(const auto& bid: depthUpdate.bids){
@@ -365,16 +364,6 @@ public:
         lastUpdateId_ = depthUpdate.lastUpdateId;
         PrintOrderBook(symbol_);
     }   
-
-    void processBufferedUpdates(){
-        for (int i = 0; i < update_cache_.size(); i++) {
-            
-            // Only process updates that come after the snapshot
-            if (update_cache_[i].lastUpdateId > lastUpdateId_) {
-                applyDepthUpdate(update_cache_[i]);
-            }
-        }
-    }
 
     void on_close(websocketpp::connection_hdl hdl) {
         std::cout << "Disconnected from WebSocket server." << std::endl;
@@ -399,8 +388,6 @@ public:
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-        // curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
         res = curl_easy_perform(curl);  
         curl_easy_cleanup(curl);
@@ -411,27 +398,11 @@ public:
         }
 
         try {
-            json snapshot;
-            try {
-                json snapshot = json::parse(response);
-                std::cout << "JSON parsed successfully!" << std::endl;
-                if (snapshot.contains("status")) {
-                    std::cout << "Status: " << snapshot["status"] << std::endl;
-                }
-
-            } catch (const json::parse_error& e) {
-                std::cerr << "Error parsing JSON: " << e.what() << std::endl;
-                std::cerr << "Exception ID: " << e.id << std::endl;
-                std::cerr << "Error at byte: " << e.byte << std::endl;
-
-                return false;
-            } catch (const std::exception& e) {
-                std::cerr << "An unexpected error occurred: " << e.what() << std::endl;
-                return false;
-            }
+            json snapshot= json::parse(response);
+            
             lastUpdateId_ = snapshot["lastUpdateId"];
-            cout<<lastUpdateId_<<"this is it"<<endl;
             if(lastUpdateId_<firstUpdateId_){
+                firstUpdateId_ = 0;
                 initialized_ = false;
                 return false;
             }
@@ -444,8 +415,8 @@ public:
             if (snapshot.contains("b") && snapshot["b"].is_array()) {
                 for (const auto& bid : snapshot["b"]) {
                     PriceLevel p1;
-                    p1.price_ = stoi(bid[0].get<string>());
-                    p1.volume_  = stof(bid[1].get<string>());
+                    p1.price_ = static_cast<uint32_t>(stod((bid[0].get<string>())));
+                    p1.volume_  = static_cast<float>(stod((bid[1].get<string>())));
                     if(p1.volume_>0){
                         updatePriceLevel(Side::Buy, p1);
                     }
@@ -454,14 +425,29 @@ public:
             if(snapshot.contains("a") &&  snapshot["a"].is_array()){
                 for (const auto& ask :  snapshot["a"]) {
                     PriceLevel p1;
-                    p1.price_ = stoi(ask[0].get<string>());
-                    p1.volume_  = stof(ask[1].get<string>());
+                    p1.price_ = static_cast<uint32_t>(stod((ask[0].get<string>())));
+                    p1.volume_  = static_cast<float>(stod((ask[1].get<string>())));
                     if(p1.volume_>0){
                         updatePriceLevel(Side::Sell, p1);
                     }
                 }
             }
             initialized_ = true;
+            //process the buffer updates here 
+            for (int i = 0; i < update_cache_.size(); i++) {
+            
+                // if the update_cache_ is empty, this means new snapshot needs to be taken, hence return false and start again
+                if(update_cache_.empty()){
+                    return false;
+                }
+                if (update_cache_[i].lastUpdateId > lastUpdateId_) {
+                    applyDepthUpdate(update_cache_[i]);
+                }
+                // if the update_cache_ is empty, this means new snapshot needs to be taken, hence return false and start again
+                if(update_cache_.empty()){
+                    return false;
+                }
+            }
         } catch (const json::parse_error& e) {
             std::cerr << "Message is not valid JSON. Parse error: " << e.what() << std::endl;
             return false;
@@ -470,8 +456,6 @@ public:
                 std::cerr << "An unexpected error occurred: " << e.what() << std::endl;
                 return false;
             }
-        cout<<"snapshot made"<<endl;
-
         return true;
     }
 
@@ -489,12 +473,7 @@ public:
             std::string lower_symbol = symbol_;
             std::transform(lower_symbol.begin(), lower_symbol.end(), lower_symbol.begin(), ::tolower);
             uri += lower_symbol + "@depth@100ms";
-            // string uri = endpoint + 
-            //             string(1, tolower(symbol_[0])) + symbol_.substr(1) + "@depth";
-            
-            // Convert symbol to lowercase for WebSocket
-            // transform(uri.begin(), uri.end(), uri.begin(), ::tolower);
-            
+           
             websocketpp::lib::error_code ec;
             client::connection_ptr con = ws_client_.get_connection(uri, ec);
             
@@ -563,18 +542,18 @@ public:
     void PrintOrderBook(const std::string& symbol) {
         std::lock_guard<std::mutex> lock(orderbook_mutex_);
         std::cout << "=== " << symbol << " ===" << std::endl;
-        std::cout << "ASKS:" << std::endl;
-        //since the prices are reversed
-        for(int i=0; i<std::min(5, (int)asks_.size()); i++){
-            std::cout <<i+1<<" "<< "price:"<<asks_[-1-i].price_ <<" "<<"volume:"<<asks_[-1-i].volume_<< std::endl;
-        }
         // Print top 5 asks (lowest prices first)
-        std::cout << "BIDS:" << std::endl;
-        //since the prices are reversed
-        for(int i=0; i<std::min(5, (int)bids_.size()); i++){
-            std::cout <<i+1<<" "<< "price:"<<bids_[-1-i].price_ <<" "<<"volume:"<<bids_[-1-i].volume_<< std::endl;
+        std::cout << "ASKS:" << std::endl;
+        //since the prices are reversed, we have to count from the back to show top levels
+        for(int i=0; i<std::min(5, (int)asks_.size()); i++){
+            std::cout <<i+1<<" "<< "price:"<<asks_[asks_.size() - 1 - i].price_ <<" "<<"volume:"<<asks_[asks_.size() - 1 - i].volume_<< std::endl;
         }
         // Print top 5 bids (highest prices first)
+        std::cout << "BIDS:" << std::endl;
+        ///since the prices are reversed, we have to count from the back to show top levels
+        for(int i=0; i<std::min(5, (int)bids_.size()); i++){
+            std::cout <<i+1<<" "<< "price:"<<bids_[bids_.size() - 1 - i].price_ <<" "<<"volume:"<<bids_[bids_.size() - 1 - i].volume_<< std::endl;
+        }
     }
 
     void stopWebSocket() {
@@ -586,9 +565,20 @@ public:
         }
     }
 
+    string removeBestEndpoint(){
 
-
+        auto it = std::find(endpoint_selector_.endpoints.begin(), endpoint_selector_.endpoints.end(), best_endpoint_);
+        if (it != endpoint_selector_.endpoints.end()) {
+           endpoint_selector_.endpoints.erase(it);
+        } 
+        if(endpoint_selector_.endpoints.empty()){
+            best_endpoint_  = "";
+        }
+        best_endpoint_ = endpoint_selector_.endpoints[0];
+        return best_endpoint_;
+    }
 };
+
 BinanceOrderBook* g_instance = nullptr;
 
 void signalHandler(int signal) {
@@ -613,24 +603,42 @@ int main(){
     BinanceOrderBook orderbook(symbol);
     g_instance = &orderbook;
     
-    cout << "Getting initial snapshot..." << endl;
     cout << "Starting WebSocket connection..." << endl;
     if (!orderbook.startWebSocket()) {
         cerr << "Failed to start WebSocket" << endl;
         return 1;
     }
     cout<<"Getting snapshot"<< endl;
-    
+
     cout << "Press Ctrl+C to stop..." << endl;
     // Keep running until interrupted
     signal(SIGINT, signalHandler);
+
+    int failure_count = 0;
     while (!should_stop_.load()) {
-        if(!orderbook.initialized_)
+        if(!orderbook.initialized_){
             if (!orderbook.RestApiSnapShot(symbol)) {
                 cerr << "Failed to get snapshot" << endl;
-                cout << "Retrying snapshot" << endl;             
+                cout << "Retrying snapshot" << endl;   
+                if(failure_count==10){
+                    cout << "Shut down current websocket and try the other endpoint" << endl;   
+                    orderbook.stopWebSocket();
+
+                    //remove old best endpoint and assign it new endpoint value
+                    string newest_endpoint = orderbook.removeBestEndpoint();
+                    if(newest_endpoint == ""){
+                        cout << "No more endpoints left" << endl;
+                        return 1;   
+                    }
+                    //start orderbook again with new endpoint
+                    orderbook.startWebSocket();
+                }
+                failure_count++;          
             }
-        
+            else{
+                failure_count = 0;
+            }
+        }
         this_thread::sleep_for(chrono::seconds(1));
     }
 
